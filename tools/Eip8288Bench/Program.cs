@@ -15,6 +15,7 @@ if (args.Length == 0 || args[0] is "-h" or "--help")
           load      scenario A: submit mode-0 wrappers to running nodes and time their propagation
           summarize join a mempool run's load.json with its node snapshots
           aggregate mean and CV of repeated mempool runs of one arm
+          wire-fixtures  genesis and proof wrappers for go-ethereum's eth/75 and eth/76 devp2p tests
         """);
     return args.Length == 0 ? 1 : 0;
 }
@@ -27,6 +28,7 @@ return args[0] switch
     "load" => await MempoolLoad.Execute(options),
     "summarize" => MempoolSummary.Execute(options),
     "aggregate" => MempoolSummary.Aggregate(options),
+    "wire-fixtures" => WireFixtures.Execute(options),
     _ => throw new ArgumentException($"unknown command {args[0]}")
 };
 
