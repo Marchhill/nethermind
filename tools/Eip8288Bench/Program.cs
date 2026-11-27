@@ -16,6 +16,7 @@ if (args.Length == 0 || args[0] is "-h" or "--help")
           summarize join a mempool run's load.json with its node snapshots
           aggregate mean and CV of repeated mempool runs of one arm
           wire-fixtures  genesis and proof wrappers for go-ethereum's eth/75 and eth/76 devp2p tests
+          eip-vectors    real-proof wrappers and their verdicts for the EIP-8437 and EIP-8518 test vectors
         """);
     return args.Length == 0 ? 1 : 0;
 }
@@ -29,6 +30,7 @@ return args[0] switch
     "summarize" => MempoolSummary.Execute(options),
     "aggregate" => MempoolSummary.Aggregate(options),
     "wire-fixtures" => WireFixtures.Execute(options),
+    "eip-vectors" => WireFixtures.ExecuteEipVectors(options),
     _ => throw new ArgumentException($"unknown command {args[0]}")
 };
 

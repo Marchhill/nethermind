@@ -82,6 +82,142 @@ internal static class WireFixtures
         return 0;
     }
 
+    /// <summary>Writes the raw real-proof vectors of the EIP-8437 and EIP-8518 assets with the native verifier's verdicts and
+    /// the verifier they were produced under; the assets' <c>check_vectors.py --compose</c> derives hashes, hints and announcements.</summary>
+    /// <remarks>A mutation flips one byte inside the proof content, the wrapper's last field, so the mutated wrapper stays well
+    /// formed and fails proof verification only. The second aggregate proves the same dependency of the same transactions as the
+    /// first with different proof bytes.</remarks>
+    public static int ExecuteEipVectors(Options options)
+    {
+        string outDir = options.Path("out", "eip8288-eip-vectors");
+        Directory.CreateDirectory(outDir);
+        NativeLeanProofVerifier verifier = NativeLeanProofVerifier.Instance;
+        verifier.EnsureAvailable();
+        SignaturePool pool = SignaturePool.LoadOrCreate(options.Path("pool", Path.Combine(outDir, "signatures.bin")), 4, Environment.ProcessorCount);
+        const int transactions = 2;
+
+        FrameDependency direct = pool.Dependency(0);
+        byte[] witness = pool.Records[0].Witness;
+        byte[] mode0 = Wrapper(MempoolWrapper.ModeDirect, direct, witness, Transactions(direct, transactions, keyedNonce: false));
+        (byte[] mode0Flipped, JsonObject mode0Flip) = Mutation(mode0, witness.Length);
+
+        FrameDependency unknown = new(UnknownScheme, pool.Records[1].Message, pool.Key);
+        byte[] unknownScheme = Wrapper(MempoolWrapper.ModeDirect, unknown, pool.Records[1].Witness, Transactions(unknown, transactions, keyedNonce: false));
+
+        FrameDependency recursive = pool.Dependency(2);
+        List<FrameDependency> deps = [recursive];
+        ValueHash256 depsHash = Eip8288Dependencies.ComputeDepsHash(deps);
+        AggregationInput input = new() { Deps = deps, Witnesses = [pool.Records[2].Witness] };
+        byte[] first = DependencyProofAggregator.Prove(input, new DependencyProofCache(verifier), Eip8288Verifier.Pinned, in depsHash);
+        // The prover is deterministic and returns a child proving exactly the requested set as is, so the second aggregate
+        // folds a proof of a superset and discards the extra dependency.
+        List<FrameDependency> superset = [recursive, pool.Dependency(3)];
+        ValueHash256 supersetHash = Eip8288Dependencies.ComputeDepsHash(superset);
+        byte[] child = DependencyProofAggregator.Prove(new AggregationInput { Deps = superset, Witnesses = [pool.Records[2].Witness, pool.Records[3].Witness] },
+            new DependencyProofCache(verifier), Eip8288Verifier.Pinned, in supersetHash);
+        byte[] second = verifier.ProveDependencyProof(in depsHash, Eip8288Constants.AggregatedVk,
+            new AggregationInput { RecursiveProofs = [new RecursiveProofInput(superset, child)], Discards = [superset[1]] });
+        Require(!first.AsSpan().SequenceEqual(second), "the prover returned identical aggregates");
+        List<Transaction> aggregated = Transactions(recursive, transactions, keyedNonce: false);
+        byte[] mode1 = Wrapper(MempoolWrapper.ModeRecursive, recursive, first, aggregated);
+        byte[] sameCoverage = Wrapper(MempoolWrapper.ModeRecursive, recursive, second, aggregated);
+        (byte[] mode1Corrupted, JsonObject mode1Flip) = Mutation(mode1, first.Length);
+
+        JsonObject vectors = new()
+        {
+            ["chainId"] = ChainId,
+            ["verifier"] = Verifier(pool.Key),
+            ["eip8437"] = new JsonArray
+            {
+                Vector("mode0", mode0, true, verifier),
+                Vector("mode0-flipped-witness", mode0Flipped, false, verifier, mode0Flip),
+                Vector("mode0-unknown-scheme", unknownScheme, false, verifier),
+            },
+            ["eip8518"] = new JsonArray
+            {
+                Vector("mode1", mode1, true, verifier),
+                Vector("mode1-corrupted-proof", mode1Corrupted, false, verifier, mode1Flip),
+                Vector("mode1-same-coverage", sameCoverage, true, verifier),
+            },
+        };
+        File.WriteAllText(Path.Combine(outDir, "eip-vectors.json"), vectors.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n");
+        return 0;
+    }
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
+    }
+
+    private static MempoolWrapper Decode(byte[] wrapper)
+    {
+        RlpReader reader = new(wrapper);
+        MempoolWrapper decoded = MempoolWrapperDecoder.Instance.Decode(ref reader)!;
+        reader.Check(wrapper.Length);
+        return decoded;
+    }
+
+    /// <summary>Flips the middle byte of the proof content ending <paramref name="wrapper"/>.</summary>
+    private static (byte[] Wrapper, JsonObject Mutation) Mutation(byte[] wrapper, int proofLength)
+    {
+        int offset = wrapper.Length - proofLength + proofLength / 2;
+        byte[] mutated = (byte[])wrapper.Clone();
+        mutated[offset] ^= 1;
+        return (mutated, new JsonObject { ["offset"] = offset, ["xor"] = 1 });
+    }
+
+    /// <summary>A vector whose wrapper decodes and validates under the pinned verifier exactly as <paramref name="valid"/> says;
+    /// a mutated one is written as its mutation of the previous vector.</summary>
+    private static JsonObject Vector(string name, byte[] wrapper, bool valid, NativeLeanProofVerifier verifier, JsonObject? mutation = null)
+    {
+        bool validated = MempoolWrapperValidator.Validate(Decode(wrapper), verifier, Eip8288Verifier.Pinned, out string? error);
+        Require(validated == valid, $"{name}: validation returned {validated} ({error})");
+        JsonObject vector = new() { ["name"] = name };
+        if (mutation is null) vector["wrapper"] = "0x" + Hex(wrapper);
+        else vector["mutation"] = mutation;
+        vector["valid"] = valid;
+        vector["error"] = error;
+        return vector;
+    }
+
+    /// <summary>The verifier the vectors were checked under: the pinned keys and the native backend package and binary.</summary>
+    private static JsonObject Verifier(ValueHash256 leanSphincsKey)
+    {
+        JsonObject backend = new()
+        {
+            ["abi"] = NativeLeanProofVerifier.AbiVersion,
+            ["rid"] = System.Runtime.InteropServices.RuntimeInformation.RuntimeIdentifier,
+        };
+        string? depsFile = (AppContext.GetData("APP_CONTEXT_DEPS_FILES") as string)?.Split(';')[0];
+        if (depsFile is not null && JsonNode.Parse(File.ReadAllText(depsFile))?["libraries"] is JsonObject libraries)
+            foreach ((string key, JsonNode? value) in libraries)
+                if (key.StartsWith("Nethermind.Crypto.Lean/", StringComparison.Ordinal))
+                {
+                    string version = key["Nethermind.Crypto.Lean/".Length..];
+                    backend["package"] = "Nethermind.Crypto.Lean";
+                    backend["version"] = version;
+                    backend["sha512"] = value?["sha512"]?.GetValue<string>();
+                    string nuspec = Path.Combine(Environment.GetEnvironmentVariable("NUGET_PACKAGES")
+                        ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages"),
+                        "nethermind.crypto.lean", version, "nethermind.crypto.lean.nuspec");
+                    if (File.Exists(nuspec)
+                        && System.Text.RegularExpressions.Regex.Match(File.ReadAllText(nuspec), "<repository[^>]*url=\"([^\"]+)\"[^>]*commit=\"([0-9a-f]+)\"") is { Success: true } match)
+                    {
+                        backend["repository"] = match.Groups[1].Value;
+                        backend["commit"] = match.Groups[2].Value;
+                    }
+                }
+        string? library = Directory.GetFiles(AppContext.BaseDirectory, "libnethermind_lean.so", SearchOption.AllDirectories).FirstOrDefault();
+        if (library is not null) backend["librarySha256"] = "0x" + Hex(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(library)));
+        return new JsonObject
+        {
+            ["aggregatedVk"] = "0x" + Hex(Eip8288Constants.AggregatedVk),
+            ["leanSphincsPublicKey"] = "0x" + Hex(leanSphincsKey.Bytes),
+            ["leanSphincsWitnessBytes"] = Eip8288Constants.LeanSphincsWitnessBytes,
+            ["backend"] = backend,
+        };
+    }
+
     private static byte[] Direct(SignaturePool pool, int claim, int transactions) =>
         Wrapper(MempoolWrapper.ModeDirect, pool.Dependency(claim), pool.Records[claim].Witness, transactions);
 
@@ -98,11 +234,20 @@ internal static class WireFixtures
         return Wrapper(MempoolWrapper.ModeRecursive, dependency, proof, SharedTransactions);
     }
 
-    private static byte[] Wrapper(byte mode, FrameDependency dependency, byte[] proof, int count)
+    private static byte[] Wrapper(byte mode, FrameDependency dependency, byte[] proof, int count) =>
+        Wrapper(mode, dependency, proof, Transactions(dependency, count, keyedNonce: true));
+
+    /// <param name="keyedNonce">Whether the transactions carry EIP-8250's empty nonce-key list, which plain EIP-8141 payloads omit.</param>
+    private static List<Transaction> Transactions(FrameDependency dependency, int count, bool keyedNonce)
     {
         List<Transaction> transactions = [];
-        for (int t = 0; t < count; t++) transactions.Add(Transaction(Account(_nextAccount++), dependency));
+        for (int t = 0; t < count; t++) transactions.Add(Transaction(Account(_nextAccount++), dependency, keyedNonce));
         transactions.Sort((a, b) => a.Hash!.Bytes.SequenceCompareTo(b.Hash!.Bytes));
+        return transactions;
+    }
+
+    private static byte[] Wrapper(byte mode, FrameDependency dependency, byte[] proof, List<Transaction> transactions)
+    {
         List<FrameDependency> deps = [dependency];
         MempoolWrapper wrapper = mode == MempoolWrapper.ModeDirect
             ? new() { Transactions = transactions, Mode = mode, Deps = deps, Proofs = [proof] }
@@ -116,7 +261,7 @@ internal static class WireFixtures
         return MempoolWrapperDecoder.Instance.Encode(wrapper).Bytes;
     }
 
-    private static Transaction Transaction(PrivateKey key, FrameDependency dependency)
+    private static Transaction Transaction(PrivateKey key, FrameDependency dependency, bool keyedNonce)
     {
         ulong dependencyGas = dependency.Scheme == Eip8288Constants.LeanSphincsScheme
             ? Eip8288Constants.LeanSphincsVerificationGas
@@ -131,7 +276,7 @@ internal static class WireFixtures
             Type = TxType.FrameTx,
             ChainId = ChainId,
             SenderAddress = key.Address,
-            NonceKeys = [],
+            NonceKeys = keyedNonce ? [] : null,
             Frames = frames,
             GasLimit = FrameTxValidation.TotalGasLimit(frames),
             GasPrice = 1_000_000_000,
